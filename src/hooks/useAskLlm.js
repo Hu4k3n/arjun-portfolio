@@ -1,219 +1,143 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
-import {
-    DEFAULT_MODEL_ID,
-    LOAD_FAILED_MESSAGE,
-    WEBGPU_UNSUPPORTED_MESSAGE,
-    WebLlmEngine,
-    isWebGpuSupported,
-    validateQuestion,
-} from '../services/webllm';
+import portfolio from '../data/portfolio.json';
+import { formatVerifiedAnswers, resolveVerifiedSelection } from '../services/askRag/answer';
+import { buildCorpus } from '../services/askRag/corpus.mjs';
+import { splitQuestion, verifiedCandidates } from '../services/askRag/retrieve';
+import { PortfolioRetriever, UNKNOWN_ANSWER } from '../services/askRag/client';
+import { isWebGpuSupported, MAX_SELECTION_TOKENS } from '../services/webllm/config';
+import { validateQuestion } from '../services/webllm/guards';
+import { buildSelectionPrompt } from '../services/webllm/prompt';
+import { retrievePortfolioAnswer, UNKNOWN_ANSWER as LEXICAL_UNKNOWN } from '../services/webllm/retrieval';
 
-/** Prefer idle time; fall back so prefetch still starts within a few seconds. */
-const PREFETCH_IDLE_TIMEOUT_MS = 2500;
-const PREFETCH_FALLBACK_MS = 800;
+const records = new Map(buildCorpus(portfolio).map((record) => [record.id, record]));
+const unknown = { text: UNKNOWN_ANSWER, sources: [] };
 
-/**
- * Prefetches the on-device model shortly after mount; first ask reuses it.
- * Holds no chat history — each ask is an independent single turn.
- */
+function sourceForFact(id) {
+    const sourceId = {
+        name: 'bio',
+        linkedin: 'linkedIn',
+        'current-role': 'cisco',
+        'cisco-start': 'cisco',
+        'sap-duration': 'sap',
+        college: 'nit-calicut',
+        degree: 'nit-calicut',
+        graduation: 'nit-calicut',
+        grade: 'nit-calicut',
+        'college-activities': 'nit-calicut.activities',
+        hometown: 'location',
+    }[id] ?? id;
+    return (records.get(sourceId) ?? records.get(`cisco.${sourceId}`))?.source;
+}
+
 export function useAskLlm() {
     const engineRef = useRef(null);
-    const loadPromiseRef = useRef(null);
+    const loadRef = useRef(null);
+    const retrievalRef = useRef(null);
     const askIdRef = useRef(0);
-    const [engineStatus, setEngineStatus] = useState(() =>
-        isWebGpuSupported() ? 'idle' : 'unsupported',
-    );
-    const [statusText, setStatusText] = useState('');
+    const [status, setStatus] = useState('idle');
     const [loadProgress, setLoadProgress] = useState(null);
-    const [errorMessage, setErrorMessage] = useState(
-        isWebGpuSupported() ? null : WEBGPU_UNSUPPORTED_MESSAGE,
-    );
-
-    useEffect(
-        () => () => {
-            askIdRef.current += 1;
-            loadPromiseRef.current = null;
-            const engine = engineRef.current;
-            engineRef.current = null;
-            if (engine) {
-                void engine.dispose();
-            }
-        },
-        [],
-    );
-
-    const ensureEngine = useCallback(async () => {
-        if (!isWebGpuSupported()) {
-            setEngineStatus('unsupported');
-            setErrorMessage(WEBGPU_UNSUPPORTED_MESSAGE);
-            throw new Error(WEBGPU_UNSUPPORTED_MESSAGE);
-        }
-
-        if (engineRef.current?.loadedModelId) {
-            return engineRef.current;
-        }
-
-        if (loadPromiseRef.current) {
-            await loadPromiseRef.current;
-            if (engineRef.current?.loadedModelId) {
-                return engineRef.current;
-            }
-        }
-
-        setEngineStatus('loading');
-        setErrorMessage(null);
-        setLoadProgress(0);
-        setStatusText('Downloading model…');
-
-        const engine = engineRef.current ?? new WebLlmEngine();
-        engineRef.current = engine;
-
-        const loadPromise = (async () => {
-            await engine.load(DEFAULT_MODEL_ID, ({ text, progress }) => {
-                setStatusText(text || 'Downloading model…');
-                setLoadProgress(typeof progress === 'number' ? progress : null);
-            });
-            if (engine.disposed) {
-                throw new Error(LOAD_FAILED_MESSAGE);
-            }
-            setEngineStatus('ready');
-            setStatusText('');
-            setLoadProgress(null);
-            return engine;
-        })();
-
-        loadPromiseRef.current = loadPromise;
-
-        try {
-            return await loadPromise;
-        } catch (cause) {
-            setEngineStatus('error');
-            setLoadProgress(null);
-            const message =
-                cause instanceof Error && cause.message
-                    ? cause.message
-                    : LOAD_FAILED_MESSAGE;
-            setErrorMessage(message);
-            setStatusText(message);
-            throw cause instanceof Error ? cause : new Error(message);
-        } finally {
-            if (loadPromiseRef.current === loadPromise) {
-                loadPromiseRef.current = null;
-            }
-        }
-    }, []);
-
-    // Warm the model while the start page is idle so the first ask is faster.
-    useEffect(() => {
-        if (!isWebGpuSupported()) {
-            return undefined;
-        }
-
-        let cancelled = false;
-        let idleId = null;
-        let timeoutId = null;
-
-        const startPrefetch = () => {
-            if (cancelled) {
-                return;
-            }
-            void ensureEngine().catch(() => {
-                // Prefetch is best-effort; ask() surfaces errors on submit.
-            });
-        };
-
-        if (typeof window !== 'undefined' && typeof window.requestIdleCallback === 'function') {
-            idleId = window.requestIdleCallback(startPrefetch, {
-                timeout: PREFETCH_IDLE_TIMEOUT_MS,
-            });
-        } else {
-            timeoutId = window.setTimeout(startPrefetch, PREFETCH_FALLBACK_MS);
-        }
-
-        return () => {
-            cancelled = true;
-            if (idleId != null && typeof window.cancelIdleCallback === 'function') {
-                window.cancelIdleCallback(idleId);
-            }
-            if (timeoutId != null) {
-                window.clearTimeout(timeoutId);
-            }
-        };
-    }, [ensureEngine]);
+    const [indexTiming, setIndexTiming] = useState(null);
 
     const cancel = useCallback(() => {
         askIdRef.current += 1;
         engineRef.current?.interrupt();
-        setEngineStatus((prev) => {
-            if (prev === 'unsupported' || prev === 'error') {
-                return prev;
-            }
-            return engineRef.current?.loadedModelId ? 'ready' : 'idle';
-        });
-        setStatusText('');
-        setLoadProgress(null);
     }, []);
 
-    const ask = useCallback(
-        async (rawQuestion) => {
-            const validated = validateQuestion(rawQuestion);
-            if (!validated.ok) {
-                throw new Error(validated.error);
+    useEffect(() => () => {
+        cancel();
+        const engine = engineRef.current;
+        engineRef.current = null;
+        loadRef.current = null;
+        retrievalRef.current?.dispose();
+        retrievalRef.current = null;
+        void engine?.dispose();
+    }, [cancel]);
+
+    const ask = useCallback(async (rawQuestion) => {
+        const validated = validateQuestion(rawQuestion);
+        if (!validated.ok) throw new Error(validated.error);
+        const { question } = validated;
+        const id = ++askIdRef.current;
+        const isCurrent = () => id === askIdRef.current;
+
+        const lexical = retrievePortfolioAnswer(question);
+        const hasDirectAnswer = lexical.answer !== LEXICAL_UNKNOWN;
+        let fallback = hasDirectAnswer ? formatVerifiedAnswers([{
+            answer: lexical.answer,
+            sources: (lexical.factIds ?? []).map(sourceForFact).filter(Boolean),
+        }]) : unknown;
+        if (hasDirectAnswer && !lexical.candidates) return fallback;
+
+        try {
+            const clauses = lexical.candidates ? [question] : splitQuestion(question);
+            let choices;
+            if (lexical.candidates) {
+                choices = [lexical.candidates.slice(0, 4).map((answer, index) => {
+                    const source = sourceForFact(lexical.candidateIds[index]);
+                    return { answer, sources: source ? [source] : [] };
+                })];
+            } else {
+                setStatus('retrieving');
+                setLoadProgress(null);
+                retrievalRef.current ??= new PortfolioRetriever();
+                const passages = await retrievalRef.current.retrieve(question, {
+                    onIndex: ({ buildMs, builtAt }) => {
+                        if (isCurrent()) setIndexTiming({ buildMs, builtAt });
+                    },
+                    isCurrent,
+                });
+                if (!isCurrent() || !passages.length) return fallback;
+                choices = clauses.map((clause) => verifiedCandidates(clause, passages, records));
+            }
+            const groups = choices.filter((candidates) => candidates.length);
+            if (!groups.length) return fallback;
+            const missing = groups.length < choices.length ? { answer: 'I couldn’t find the other detail.' } : null;
+            if (!hasDirectAnswer) fallback = formatVerifiedAnswers([...groups.map(([top]) => top), missing]);
+            if (!isWebGpuSupported() || engineRef.current?.generating) return fallback;
+
+            if (!loadRef.current) {
+                const load = (async () => {
+                    const { WebLlmEngine } = await import('../services/webllm/engine');
+                    if (!isCurrent()) throw new Error('cancelled');
+                    engineRef.current ??= new WebLlmEngine();
+                    const engine = engineRef.current;
+                    await engine.load(undefined, ({ progress }) => {
+                        if (engineRef.current === engine) setLoadProgress(progress);
+                    });
+                    if (engineRef.current === engine) setLoadProgress(null);
+                    return engine;
+                })();
+                loadRef.current = load;
+                load.catch(() => {
+                    if (loadRef.current === load) loadRef.current = null;
+                });
             }
 
-            const askId = askIdRef.current + 1;
-            askIdRef.current = askId;
-
-            const engine = await ensureEngine();
-            if (askId !== askIdRef.current) {
-                throw new Error('cancelled');
+            setStatus(engineRef.current?.loadedModelId ? 'replying' : 'loading');
+            const engine = await loadRef.current;
+            if (!isCurrent() || engine.generating || engine.disposed) return fallback;
+            setStatus('replying');
+            const selected = [];
+            for (const [index, candidates] of choices.entries()) {
+                if (!isCurrent()) return fallback;
+                if (!candidates.length) continue;
+                const { system, grammar } = buildSelectionPrompt(candidates);
+                const { text } = await engine.askOnce(clauses[index], system, {
+                    maxTokens: MAX_SELECTION_TOKENS,
+                    grammar,
+                });
+                selected.push(resolveVerifiedSelection(text, candidates) ?? candidates[0]);
             }
-
-            setEngineStatus('replying');
-            setStatusText('Thinking…');
-            setLoadProgress(null);
-            setErrorMessage(null);
-
-            try {
-                const answer = await engine.askOnce(validated.question);
-                if (askId !== askIdRef.current) {
-                    throw new Error('cancelled');
-                }
-                setEngineStatus('ready');
-                setStatusText('');
-                return answer;
-            } catch (cause) {
-                if (askId !== askIdRef.current || cause?.message === 'cancelled') {
-                    throw new Error('cancelled');
-                }
-                const message =
-                    cause instanceof Error && cause.message
-                        ? cause.message
-                        : LOAD_FAILED_MESSAGE;
-                setEngineStatus(engineRef.current?.loadedModelId ? 'ready' : 'error');
-                setErrorMessage(message);
-                setStatusText('');
-                throw cause instanceof Error ? cause : new Error(message);
+            return formatVerifiedAnswers([...selected, missing]);
+        } catch {
+            return fallback;
+        } finally {
+            if (isCurrent()) {
+                setStatus('idle');
+                setLoadProgress(null);
             }
-        },
-        [ensureEngine],
-    );
+        }
+    }, []);
 
-    const isReady =
-        engineStatus === 'ready' ||
-        engineStatus === 'idle' ||
-        engineStatus === 'replying' ||
-        engineStatus === 'loading';
-
-    return {
-        /** idle | loading | ready | replying | error | unsupported */
-        status: engineStatus,
-        statusText,
-        loadProgress,
-        errorMessage,
-        isReady: isReady && engineStatus !== 'unsupported',
-        isUnsupported: engineStatus === 'unsupported',
-        ask,
-        cancel,
-    };
+    return { ask, cancel, status, loadProgress, indexTiming };
 }

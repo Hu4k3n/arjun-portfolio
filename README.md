@@ -9,7 +9,7 @@ A game-styled personal portfolio: a React front end wrapping a Godot 4 web expor
 - React 19 + `react-router-dom` (`HashRouter`), Create React App 5
 - Godot 4 WebAssembly export, served as static files from `public/`
 - GSAP and OGL for menu animation and background effects
-- In-browser Ask bar via `@mlc-ai/web-llm` (WebGPU, no backend)
+- In-browser Ask bar with hybrid retrieval and WebLLM
 - Deployed to GitHub Pages from the `gh-pages` branch
 
 ## Quick start
@@ -21,21 +21,19 @@ npm run dev
 
 Open **http://localhost:3000/arjun-portfolio/** — the path prefix is required. See [Serving from a sub-path](#serving-from-a-sub-path).
 
-### Optional: the Ask bar
+### Ask bar
 
-The Ask bar runs a small LLM **entirely in the browser** with [`@mlc-ai/web-llm`](https://github.com/mlc-ai/web-llm) (WebGPU + a web worker). No backend and no API keys.
+Ask about Arjun’s work, projects, education, skills, or contact details. Ask Bar searches a build-time portfolio index in the browser and uses WebLLM to select a verified answer on supported devices. Every question is independent, and answers stay within 30 words. The first build downloads a pinned embedding model.
 
-- One question → one answer (no chat history)
-- Replies capped at **100 words**
-- Needs **Chrome or Edge 113+** (WebGPU); the model downloads on first load of the start page and is cached afterward
-- Implementation notes: `docs/webllm-askbar-implementation.md`
+See [the Ask Bar architecture](docs/webllm-askbar-implementation.md) for the retrieval flow and how to add facts.
 
 ## Scripts
 
 | Script | What it does |
 | --- | --- |
 | `npm run dev` | Dev server with hot reload at `/arjun-portfolio/` |
-| `npm run build` | Production build into `build/` |
+| `npm run build` | Build the Ask index and production site into `build/` |
+| `npm run ask:index` | Refresh the portfolio’s browser search index |
 | `npm test` | Test runner in watch mode |
 | `npm start` | Serves `build/` at the domain root — see caveat below |
 

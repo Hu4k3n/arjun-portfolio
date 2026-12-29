@@ -4,6 +4,7 @@
   "private": true,
   "homepage": "https://Hu4k3n.github.io/arjun-portfolio",
   "dependencies": {
+    "@huggingface/transformers": "3.8.1",
     "@mlc-ai/web-llm": "^0.2.85",
     "@testing-library/dom": "^10.4.0",
     "@testing-library/jest-dom": "^6.6.3",
@@ -23,7 +24,10 @@
     "dev": "react-scripts start",
     "build": "react-scripts build",
     "test": "react-scripts test",
-    "eject": "react-scripts eject"
+    "eject": "react-scripts eject",
+    "ask:index": "node scripts/build-ask-index.mjs",
+    "predev": "npm run ask:index",
+    "prebuild": "npm run ask:index"
   },
   "eslintConfig": {
     "extends": [

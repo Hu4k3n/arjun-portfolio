@@ -1,7 +1,8 @@
 import React, { useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { GlassCard } from 'react-glass-ui';
 import { useAskLlm } from '../../hooks/useAskLlm';
-import { MAX_INPUT_CHARS } from '../../services/webllm';
+import { MAX_INPUT_CHARS } from '../../services/webllm/config';
+import { ProfileCardInfo } from '../utils/constant';
 import AskBarLoading from './AskBarLoading';
 import './AskBar.css';
 
@@ -9,7 +10,7 @@ const MAX_LENGTH = MAX_INPUT_CHARS;
 const LINE_STAGGER_MS = 140;
 const LINE_REVEAL_OFFSET_MS = 180;
 const WIDTH_MAX_RATIO = 0.5;
-const PLACEHOLDER = 'Ask me anything...';
+const PLACEHOLDER = 'Ask about Arjun…';
 /** Reserved trailing slot so the plane stays docked while text grows. */
 const SUBMIT_SPACE = 40;
 const FORM_LEFT_PAD = 20;
@@ -87,8 +88,7 @@ function splitRevealLines(text) {
     if (trimmed.includes('\n')) {
         return trimmed.split('\n');
     }
-    const sentences = trimmed.match(/[^.!?]+[.!?]+|[^.!?]+$/g);
-    return (sentences ?? [trimmed]).map((part) => part.trim()).filter(Boolean);
+    return trimmed.split(/(?<=[.!?])\s+/);
 }
 
 function FadingAnswer({ text }) {
@@ -102,7 +102,9 @@ function FadingAnswer({ text }) {
                     className="ask-bar-line"
                     style={{ animationDelay: `${LINE_REVEAL_OFFSET_MS + index * LINE_STAGGER_MS}ms` }}
                 >
-                    {line.length === 0 ? '\u00a0' : line}
+                    {/^(https:\/\/\S+|[^\s@]+@[^\s@]+\.[^\s@]+)$/.test(line) ? (
+                        <a href={line.startsWith('https://') ? line : `mailto:${line}`}>{line}</a>
+                    ) : line}
                 </span>
             ))}
         </p>
@@ -113,49 +115,14 @@ function maxContentWidth() {
     return Math.floor(window.innerWidth * WIDTH_MAX_RATIO);
 }
 
-function loadingLabel(llm) {
-    if (llm.status === 'loading') {
-        return 'Downloading model';
-    }
-    return 'Thinking';
-}
-
-function ModelReadyProgress({ visible, progress }) {
-    const hasProgress = typeof progress === 'number';
-    const percent = hasProgress ? Math.max(0, Math.min(100, Math.round(progress * 100))) : null;
-
-    return (
-        <div
-            className={`ask-bar-ready ${visible ? 'is-visible' : ''}`}
-            role="status"
-            aria-live="polite"
-            aria-busy={visible}
-            aria-hidden={!visible}
-        >
-            <div className="ask-bar-ready-track" aria-hidden="true">
-                <div
-                    className={`ask-bar-ready-fill ${hasProgress ? '' : 'is-indeterminate'}`.trim()}
-                    style={hasProgress ? { width: `${percent}%` } : undefined}
-                />
-            </div>
-            <span className="ask-bar-ready-label">
-                Getting ready{percent != null ? ` · ${percent}%` : '…'}
-            </span>
-            {visible ? (
-                <p className="ask-bar-ready-disclaimer">
-                    First-time loading can take a while.
-                </p>
-            ) : null}
-        </div>
-    );
-}
-
-function AskBar({ className = '', onReadyChange }) {
+function AskBar({ className = '', onSource }) {
     const panelId = useId();
-    const { ask, cancel, status: llmStatus, statusText, loadProgress } = useAskLlm();
+    const { ask, cancel, status: llmStatus, loadProgress, indexTiming } = useAskLlm();
+    const requestRef = useRef(0);
     const [query, setQuery] = useState('');
     const [question, setQuestion] = useState('');
     const [answer, setAnswer] = useState('');
+    const [sources, setSources] = useState([]);
     const [status, setStatus] = useState('idle');
     const [panelHeight, setPanelHeight] = useState(0);
     const [barWidth, setBarWidth] = useState(null);
@@ -168,19 +135,11 @@ function AskBar({ className = '', onReadyChange }) {
     const panelRef = useRef(null);
     const placeholderWidthRef = useRef(0);
 
-    const modelReady = llmStatus === 'ready' || llmStatus === 'replying';
-    const showWarmupProgress = llmStatus === 'idle' || llmStatus === 'loading';
     const isLoading = status === 'loading';
     const isAnswer = status === 'answer';
     const hasContent = query.trim().length > 0;
     const showClose = hasContent || isLoading || isAnswer;
     const showSubmit = hasContent && !isAnswer;
-    const llm = { status: llmStatus, statusText, loadProgress };
-
-    useEffect(() => {
-        onReadyChange?.(modelReady);
-        return () => onReadyChange?.(false);
-    }, [modelReady, onReadyChange]);
 
     const glassProps = isAnswer ? glassBlob : glassIdle;
     const cardClass = ['ask-bar-card', isAnswer ? 'is-blob' : '', isAnswer ? 'is-open' : '']
@@ -188,10 +147,6 @@ function AskBar({ className = '', onReadyChange }) {
         .join(' ');
 
     const measureBarWidth = useCallback(() => {
-        if (!modelReady) {
-            return;
-        }
-
         const cap = maxContentWidth();
         let natural = 0;
 
@@ -235,11 +190,11 @@ function AskBar({ className = '', onReadyChange }) {
         }
 
         setBarWidth(Math.min(Math.ceil(natural), cap));
-    }, [isAnswer, isLoading, modelReady, query, showClose, showSubmit]);
+    }, [isAnswer, isLoading, query, showClose, showSubmit]);
 
     useLayoutEffect(() => {
         measureBarWidth();
-    }, [measureBarWidth, query, question, answer, status, panelHeight, llm.statusText, llm.loadProgress, modelReady]);
+    }, [measureBarWidth, query, question, answer, status, panelHeight, llmStatus, loadProgress]);
 
     useEffect(() => {
         if (!animateWidth) {
@@ -277,11 +232,13 @@ function AskBar({ className = '', onReadyChange }) {
     }, [isAnswer, question, answer, barWidth]);
 
     const collapse = useCallback(() => {
+        requestRef.current += 1;
         cancel();
         setAnimateWidth(true);
         setStatus('idle');
         setQuestion('');
         setAnswer('');
+        setSources([]);
     }, [cancel]);
 
     useEffect(() => {
@@ -311,22 +268,21 @@ function AskBar({ className = '', onReadyChange }) {
 
         // Replace any previous Q&A — no held context.
         setAnswer('');
+        setSources([]);
         setQuestion(prompt);
         setAnimateWidth(true);
         setStatus('loading');
 
+        const request = ++requestRef.current;
         try {
             const reply = await ask(prompt);
-            setAnswer(reply);
+            if (request !== requestRef.current) return;
+            setAnswer(reply.text);
+            setSources(reply.sources);
             setAnimateWidth(true);
             setStatus('answer');
         } catch (cause) {
-            if (cause?.message === 'cancelled') {
-                setStatus('idle');
-                setQuestion('');
-                setAnswer('');
-                return;
-            }
+            if (request !== requestRef.current) return;
             setAnswer(cause?.message || "Couldn't generate an answer. Try again.");
             setAnimateWidth(true);
             setStatus('answer');
@@ -398,106 +354,113 @@ function AskBar({ className = '', onReadyChange }) {
         setQuery(text.slice(0, MAX_LENGTH));
     };
 
-    const rootStyle = modelReady
-        ? barWidth
-            ? { width: barWidth, maxWidth: '50vw' }
-            : { maxWidth: '50vw' }
-        : undefined;
-
-    if (!modelReady && !showWarmupProgress) {
-        return null;
-    }
+    const rootStyle = barWidth ? { width: barWidth } : undefined;
 
     return (
         <div
-            className={`ask-bar ${modelReady ? '' : 'is-warming'} ${isLoading ? 'is-loading' : ''} ${isAnswer ? 'is-open' : ''} ${animateWidth ? 'is-width-animating' : ''} ${showClose ? 'has-close' : ''} ${className}`.trim()}
+            className={`ask-bar ${isLoading ? 'is-loading' : ''} ${isAnswer ? 'is-open' : ''} ${animateWidth ? 'is-width-animating' : ''} ${showClose ? 'has-close' : ''} ${className}`.trim()}
             style={rootStyle}
         >
-            {modelReady ? (
-                <>
-                    <span ref={sizerRef} className="ask-bar-input-sizer" aria-hidden="true">
-                        {query || PLACEHOLDER}
-                    </span>
+            <span ref={sizerRef} className="ask-bar-input-sizer" aria-hidden="true">
+                {query || PLACEHOLDER}
+            </span>
 
-                    {showClose && (
-                        <button
-                            type="button"
-                            className="ask-bar-close"
-                            onClick={onClose}
-                            aria-label={isLoading ? 'Cancel' : 'Clear'}
-                        >
-                            &times;
-                        </button>
-                    )}
+            {showClose && (
+                <button
+                    type="button"
+                    className="ask-bar-close"
+                    onClick={onClose}
+                    aria-label={isLoading ? 'Cancel' : 'Clear'}
+                >
+                    &times;
+                </button>
+            )}
 
-                    <GlassCard {...glassProps} className={cardClass} contentClassName="ask-bar-card-content">
-                        <div className="ask-bar-stage">
-                            <form
-                                ref={formRef}
-                                className={`ask-bar-form ${showSubmit ? 'has-submit' : ''} ${isLoading ? 'is-exiting' : ''}`.trim()}
-                                role="search"
-                                aria-hidden={isLoading}
-                                onSubmit={onSubmit}
+            <GlassCard {...glassProps} className={cardClass} contentClassName="ask-bar-card-content">
+                <div className="ask-bar-stage">
+                    <form
+                        ref={formRef}
+                        className={`ask-bar-form ${showSubmit ? 'has-submit' : ''} ${isLoading ? 'is-exiting' : ''}`.trim()}
+                        role="search"
+                        aria-hidden={isLoading}
+                        onSubmit={onSubmit}
+                    >
+                        <SearchIcon />
+                        <label className="ask-bar-visually-hidden" htmlFor={`${panelId}-input`}>
+                            Ask about Arjun
+                        </label>
+                        <input
+                            id={`${panelId}-input`}
+                            ref={inputRef}
+                            className="ask-bar-input"
+                            type="text"
+                            value={query}
+                            placeholder={PLACEHOLDER}
+                            maxLength={MAX_LENGTH}
+                            autoComplete="off"
+                            spellCheck="false"
+                            aria-controls={panelId}
+                            tabIndex={isLoading ? -1 : 0}
+                            onChange={onQueryChange}
+                            onKeyDown={onKeyDown}
+                            onPaste={onPaste}
+                        />
+                        {showSubmit && (
+                            <button
+                                type="submit"
+                                className="ask-bar-submit"
+                                aria-label="Ask"
+                                tabIndex={isLoading ? -1 : 0}
+                                disabled={isLoading}
                             >
-                                <SearchIcon />
-                                <label className="ask-bar-visually-hidden" htmlFor={`${panelId}-input`}>
-                                    Ask anything about Arjun
-                                </label>
-                                <input
-                                    id={`${panelId}-input`}
-                                    ref={inputRef}
-                                    className="ask-bar-input"
-                                    type="text"
-                                    value={query}
-                                    placeholder={PLACEHOLDER}
-                                    maxLength={MAX_LENGTH}
-                                    autoComplete="off"
-                                    spellCheck="false"
-                                    aria-controls={panelId}
-                                    tabIndex={isLoading ? -1 : 0}
-                                    onChange={onQueryChange}
-                                    onKeyDown={onKeyDown}
-                                    onPaste={onPaste}
-                                />
-                                {showSubmit && (
-                                    <button
-                                        type="submit"
-                                        className="ask-bar-submit"
-                                        aria-label="Ask"
-                                        tabIndex={isLoading ? -1 : 0}
-                                        disabled={isLoading}
-                                    >
-                                        <SubmitIcon />
-                                    </button>
-                                )}
-                            </form>
+                                <SubmitIcon />
+                            </button>
+                        )}
+                    </form>
 
-                            <AskBarLoading
-                                ref={loadingRef}
-                                active={isLoading}
-                                label={loadingLabel(llm)}
-                                progress={llm.status === 'loading' ? llm.loadProgress : null}
-                            />
+                    <AskBarLoading
+                        ref={loadingRef}
+                        active={isLoading}
+                        label={{ retrieving: 'Searching portfolio', loading: 'Loading answer model', replying: 'Answering' }[llmStatus]}
+                        indexTiming={indexTiming}
+                        timed={llmStatus === 'retrieving' || llmStatus === 'loading'}
+                        progress={llmStatus === 'loading' ? loadProgress : null}
+                    />
+                </div>
+
+                <div
+                    id={panelId}
+                    className={`ask-bar-panel ${isAnswer ? 'is-open' : ''}`}
+                    style={{ height: panelHeight }}
+                    aria-hidden={!isAnswer}
+                >
+                    <div className="ask-bar-panel-inner" ref={panelRef}>
+                        <p className="ask-bar-question">{question}</p>
+                        <div className="ask-bar-body" aria-live="polite">
+                            {isAnswer && <FadingAnswer text={answer} />}
+                            {isAnswer && sources.length > 0 && (
+                                <ul className="ask-bar-sources" aria-label="Portfolio sources">
+                                    {sources.map((source) => (
+                                        <li key={`${source.section}-${source.label}`}>
+                                            {source.section === 'about' ? (
+                                                <button type="button" onClick={() => onSource?.(source)}>
+                                                    {source.label}
+                                                </button>
+                                            ) : source.label}
+                                        </li>
+                                    ))}
+                                </ul>
+                            )}
+                            {isAnswer && (
+                                <p className="ask-bar-contact">
+                                    For more details, email{' '}
+                                    <a href={`mailto:${ProfileCardInfo.email}`}>{ProfileCardInfo.email}</a>.
+                                </p>
+                            )}
                         </div>
-
-                        <div
-                            id={panelId}
-                            className={`ask-bar-panel ${isAnswer ? 'is-open' : ''}`}
-                            style={{ height: panelHeight }}
-                            aria-hidden={!isAnswer}
-                        >
-                            <div className="ask-bar-panel-inner" ref={panelRef}>
-                                <p className="ask-bar-question">{question}</p>
-                                <div className="ask-bar-body" aria-live="polite">
-                                    {isAnswer && <FadingAnswer text={answer} />}
-                                </div>
-                            </div>
-                        </div>
-                    </GlassCard>
-                </>
-            ) : null}
-
-            <ModelReadyProgress visible={showWarmupProgress} progress={loadProgress} />
+                    </div>
+                </div>
+            </GlassCard>
         </div>
     );
 }

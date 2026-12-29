@@ -1,5 +1,6 @@
 import React from 'react';
 import { GlassCard } from 'react-glass-ui';
+import AskBar from '../AskBar';
 import { formatDateRange } from '../utils/constant';
 import './AboutSections.css';
 
@@ -37,6 +38,8 @@ function AboutCard({ title, entries }) {
                     <li
                         key={`${entry.org}-${entry.startDate?.getTime?.() ?? entry.role}`}
                         className="about-glass-entry"
+                        id={`about-${entry.id}`}
+                        tabIndex={-1}
                     >
                         <div className="about-glass-entry-head">
                             <span className="about-glass-role">{entry.role}</span>
@@ -64,9 +67,10 @@ function AboutCard({ title, entries }) {
     );
 }
 
-function AboutSections({ education, experience }) {
+function AboutSections({ education, experience, onSource }) {
     return (
         <div className="about-sections">
+            <AskBar className="about-ask-bar" onSource={onSource} />
             <AboutCard title="Education" entries={education} />
             <AboutCard title="Experience" entries={experience} />
         </div>

@@ -6,6 +6,10 @@
     max-width: 36rem;
 }
 
+.about-ask-bar {
+    align-self: center;
+}
+
 .about-glass-card {
     position: relative;
     width: 100% !important;

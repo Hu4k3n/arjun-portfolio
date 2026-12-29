@@ -13,18 +13,28 @@ import UIGlassButton from '../Button/UIGlassButton';
 import AskBar from '../AskBar';
 import GlassNav from '../GlassNav';
 import AboutSections from '../AboutSections';
-import { isWebGpuSupported } from '../../services/webllm';
 
 function StartPage() {
     const navigate = useNavigate();
     const { pauseAudio } = useContext(AudioContext);
-    const showAskBar = isWebGpuSupported();
     const [activeSection, setActiveSection] = useState('home');
-    const [askReady, setAskReady] = useState(false);
+    const [focusedSource, setFocusedSource] = useState(null);
+
+    useEffect(() => {
+        if (activeSection === 'about' && focusedSource) {
+            document.getElementById(`about-${focusedSource}`)?.focus();
+            setFocusedSource(null);
+        }
+    }, [activeSection, focusedSource]);
 
     useEffect(() => {
         pauseAudio();
     }, [pauseAudio]);
+
+    const openSource = ({ section, entryId }) => {
+        setFocusedSource(entryId);
+        setActiveSection(section);
+    };
 
     const goToGame = () => {
         navigate('/main');
@@ -67,16 +77,7 @@ function StartPage() {
                     >
                         {renderProfileCard()}
                         <h1 className="main-menu-title">Hello there!</h1>
-                        {showAskBar ? (
-                            <>
-                                <AskBar onReadyChange={setAskReady} />
-                                {askReady ? (
-                                    <p className="ask-bar-disclaimer">
-                                        Powered by a small on-device LLM via WebGPU. It can make mistakes.
-                                    </p>
-                                ) : null}
-                            </>
-                        ) : null}
+                        <AskBar onSource={openSource} />
                         <UIGlassButton onClick={onResume}>See my Resume</UIGlassButton>
                         <Socials glass />
                     </section>
@@ -104,6 +105,7 @@ function StartPage() {
                         <AboutSections
                             education={aboutEducation}
                             experience={aboutExperience}
+                            onSource={openSource}
                         />
                     </section>
                 )}

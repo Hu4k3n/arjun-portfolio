@@ -1,13 +1,12 @@
 import {
     CHAT_TEMPERATURE,
+    CONTEXT_WINDOW,
     DEFAULT_MODEL_ID,
-    EMPTY_ANSWER_FALLBACK,
-    MAX_OUTPUT_WORDS,
+    F32_MODEL_ID,
     MAX_TOKENS,
     isWebGpuSupported,
 } from './config';
-import { countWords, truncateToWords } from './guards';
-import { getSystemPrompt } from './prompt';
+import { validatePromptBudget } from './prompt';
 
 /**
  * Owns one WebLLM worker + engine for a load cycle.
@@ -28,7 +27,7 @@ export class WebLlmEngine {
         this.generating = false;
     }
 
-    load(modelId = DEFAULT_MODEL_ID, onProgress) {
+    load(modelId, onProgress) {
         this.onProgress = onProgress ?? null;
 
         this.loadChain = this.loadChain
@@ -45,6 +44,12 @@ export class WebLlmEngine {
 
         if (!isWebGpuSupported()) {
             throw new Error('WebGPU is not supported in this browser.');
+        }
+
+        if (!modelId) {
+            const adapter = await navigator.gpu.requestAdapter({ powerPreference: 'high-performance' });
+            if (!adapter) throw new Error('No WebGPU adapter is available.');
+            modelId = adapter.features.has('shader-f16') ? DEFAULT_MODEL_ID : F32_MODEL_ID;
         }
 
         const { CreateWebWorkerMLCEngine } = await import('@mlc-ai/web-llm');
@@ -69,7 +74,7 @@ export class WebLlmEngine {
             try {
                 this.engine = await CreateWebWorkerMLCEngine(this.worker, modelId, {
                     initProgressCallback,
-                });
+                }, { context_window_size: CONTEXT_WINDOW });
             } catch (error) {
                 try {
                     this.worker.terminate();
@@ -82,7 +87,7 @@ export class WebLlmEngine {
         } else {
             this.interrupt();
             this.engine.setInitProgressCallback?.(initProgressCallback);
-            await this.engine.reload(modelId);
+            await this.engine.reload(modelId, { context_window_size: CONTEXT_WINDOW });
         }
 
         if (this.disposed) {
@@ -93,86 +98,35 @@ export class WebLlmEngine {
         this.loadedModelId = modelId;
     }
 
-    /**
-     * Yields content deltas. Soft-stops yielding past MAX_OUTPUT_WORDS without
-     * interruptGenerate (drains the stream instead) so the next ask still works.
-     * @param {{ question: string }} request
-     */
-    async *streamReply({ question }) {
-        if (!this.engine || this.disposed) {
-            throw new Error('Model is not loaded.');
+    async askOnce(question, system, options = {}) {
+        if (!this.engine || this.disposed || this.generating) {
+            throw new Error('Model is unavailable.');
         }
-
-        const messages = [
-            { role: 'system', content: getSystemPrompt() },
-            { role: 'user', content: question },
-        ];
-
+        const promptBound = validatePromptBudget(system, question);
         this.generating = true;
-        let text = '';
-
         try {
-            const stream = await this.engine.chat.completions.create({
-                messages,
+            const result = await this.engine.chat.completions.create({
+                messages: [
+                    { role: 'system', content: system },
+                    { role: 'user', content: question },
+                ],
                 temperature: CHAT_TEMPERATURE,
-                max_tokens: MAX_TOKENS,
-                stream: true,
+                max_tokens: options.maxTokens ?? MAX_TOKENS,
+                ...(options.grammar && { response_format: { type: 'grammar', grammar: options.grammar } }),
+                stream: false,
             });
-
-            let stopYielding = false;
-
-            for await (const chunk of stream) {
-                if (this.disposed) {
-                    break;
-                }
-
-                // Past the word cap: keep draining so the runtime lock releases,
-                // but do not interruptGenerate (breaks later asks).
-                if (stopYielding) {
-                    continue;
-                }
-
-                const delta = chunk.choices?.[0]?.delta?.content;
-                if (!delta) {
-                    continue;
-                }
-
-                const next = text + delta;
-                if (countWords(next) > MAX_OUTPUT_WORDS) {
-                    stopYielding = true;
-                    continue;
-                }
-
-                text = next;
-                yield delta;
-            }
+            return {
+                text: result.choices[0]?.message.content?.trim() ?? '',
+                usage: result.usage,
+                promptBound,
+            };
         } finally {
-            this.generating = false;
             try {
                 await this.engine?.resetChat?.();
-            } catch {
-                // Best-effort hygiene; never keep turns in messages either way.
+            } finally {
+                this.generating = false;
             }
         }
-
-        if (!String(text).trim()) {
-            yield EMPTY_ANSWER_FALLBACK;
-        }
-    }
-
-    /**
-     * Collect a full single-turn answer with the hard word limit applied.
-     */
-    async askOnce(question) {
-        let answer = '';
-        for await (const delta of this.streamReply({ question })) {
-            answer += delta;
-        }
-        const trimmed = answer.trim();
-        if (!trimmed) {
-            return EMPTY_ANSWER_FALLBACK;
-        }
-        return truncateToWords(trimmed, MAX_OUTPUT_WORDS);
     }
 
     interrupt() {
